@@ -1,6 +1,6 @@
-# Implementation Details
+# Current Implementation Details
 
-Version 1.0
+This document describes the current public implementation. Provider and model settings are configurable; see [DEPLOYMENT.md](./DEPLOYMENT.md).
 
 ## Overview
 
@@ -11,14 +11,13 @@ This document describes the technical implementation of the PDF document analysi
 The system is structured around a typical AI document retrieval pipeline:
 
 - The user uploads a PDF document through the frontend interface.
-- The uploaded file is processed in the server layer.
-- PDF text is extracted page by page.
+- PDF text is extracted in the browser with PDF.js and sent to authenticated server functions for processing.
 - Text is cleaned and segmented into smaller chunks.
-- Each chunk is converted into an embedding vector.
+- Each chunk is converted into an embedding vector using the configured embedding provider.
 - The vectors are stored in PostgreSQL using pgvector.
 - Users ask natural-language questions.
 - Relevant chunks are retrieved using similarity matching.
-- The AI model generates a contextual response based on those chunks.
+- The configured chat model generates a contextual response based on those chunks.
 
 ## 2. Frontend
 
@@ -42,7 +41,7 @@ The backend is responsible for the heavy logic:
 - Chunking large documents into manageable segments
 - Generating embeddings
 - Querying the vector database
-- Sending the retrieved context to Gemini for final answer generation
+- Sending retrieved context to the configured chat provider for answer generation, review, or correction
 
 The server-side logic is organized to keep processing steps explicit and maintainable.
 
@@ -52,14 +51,15 @@ The project uses PDF.js for extracting text from PDF files. This required carefu
 
 This was one of the first major technical fixes in the project and was essential for reliable document upload handling.
 
-## 5. AI and Embeddings
+## 5. AI Providers and Embeddings
 
-The system uses Google Gemini for two purposes:
+The chat/metadata provider and embedding provider can be configured independently:
 
-- Embedding generation for document chunks
-- Final answer generation based on retrieved context
+- Gemini is the configured chat provider by default and handles metadata, summaries, and answers based on retrieved context.
+- Embeddings use the configured embedding provider. Ollama can be selected independently of the chat provider; the documented local setup uses `qwen3-embedding:latest`.
+- The current database schema expects 3,072-dimensional embeddings. Use the same embedding model and dimensions for both document chunks and question queries.
 
-Gemini integration required handling response formatting carefully because AI outputs were occasionally wrapped in Markdown code fences. A parsing layer was added to clean these outputs before converting them into JSON objects.
+Provider errors, model availability, rate limits, and output formatting are handled by server-side logic. See `DEPLOYMENT.md` for environment variables and provider setup.
 
 ## 6. Vector Search with pgvector
 
@@ -78,9 +78,10 @@ The complete workflow can be summarized as follows:
 5. Embeddings stored in database
 6. User asks a question
 7. Question is embedded and matched against stored vectors
-8. Relevant passages are retrieved
-9. Retrieved context is sent to Gemini
-10. Response is returned to the user
+8. Relevant passages are retrieved and numbered as answer sources
+9. Retrieved context and the question are sent to the configured chat provider
+10. The answer is checked for citations to retrieved source numbers; with the default Gemini provider, a stronger Gemini model reviews grounding and can request corrections
+11. If generation, review, or correction cannot produce an acceptable answer, the app returns clearly labeled quoted excerpts from retrieved passages instead of a synthesized answer
 
 ## 8. Challenges and Fixes
 

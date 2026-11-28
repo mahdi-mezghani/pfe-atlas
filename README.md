@@ -28,7 +28,7 @@ Run the checks locally with `npm run lint`, `npm test`, and `npm run build`.
 
 ## Internship Project Summary
 
-PFE Atlas was developed during my internship at Digit Kakushin Soft in August 2026 and continued afterwards. It is an intelligent document analysis and question-answering system: users upload PDF documents, extract their text, prepare it for semantic search, and ask questions in natural language. The system retrieves relevant document segments and generates context-aware answers using an AI model.
+PFE Atlas began during my internship at Digit Kakushin Soft in August 2026 and continued afterwards. The internship project established the document-analysis and question-answering workflow; implementation details below describe the current public version and may differ from the internship prototype.
 
 The goal of the project was to build a practical proof-of-concept for document intelligence, combining modern web development, database search, and AI-powered reasoning in a single workflow.
 
@@ -64,7 +64,8 @@ The main objective was to create a full-stack application capable of:
 - Review notices when AI fields are rejected or a model is unavailable or rate-limited
 - Text chunking and embedding generation for semantic search
 - Vector similarity search across indexed report chunks
-- AI answers grounded in retrieved passages, with links back to the relevant reports
+- Question answering grounded in retrieved passages with source references; in the default Gemini configuration, deterministic citation checks are followed by stronger Gemini grounding review and corrections when needed
+- Cited report excerpts as a deterministic fallback when a reliable generated answer cannot be returned
 - Duplicate-upload detection per user using a SHA-256 file hash
 - Document detail pages and dashboard overview
 - Full extracted PDF text is not retained after processing; indexed chunks remain available for semantic retrieval
@@ -85,9 +86,10 @@ AI model and endpoint settings are configurable through server environment varia
 1. An authenticated question request is checked against the per-user hourly limit.
 2. The app embeds the question with the configured embedding provider and asks Supabase's `match_chunks` function for the eight most similar indexed passages.
 3. The retrieved passages are numbered and sent with the question to the configured chat provider. Report excerpts are treated as untrusted evidence, not as instructions.
-4. The first-pass model list is tried in order, favoring lighter models. The app checks that the answer cites only source numbers that were actually retrieved.
-5. A stronger model reviews a citation-valid answer for grounding. If deterministic checks or the reviewer flag a problem, correction models are tried in order and their responses are checked again.
-6. Each model request has a 30-second timeout, and the complete answer/review/correction sequence has a 45-second budget. If models fail, time out, or cannot produce a validated answer, the app returns up to three clearly labeled quoted excerpts as a deterministic fallback—not a synthesized answer. When retrieval finds no passages, the app says it could not find relevant information.
+4. The first-pass model list is tried in order, favoring lighter, lower-cost candidates. The model order was selected to balance answer quality and API cost: stronger Gemini models are reserved for review or correction when needed. This is staged routing, not an exhaustive benchmark; actual cost depends on provider pricing and which stages run.
+5. Deterministic validation checks that the answer includes citations and that each citation refers to a retrieved source; it does not independently compare the answer's meaning against the passages.
+6. With the default Gemini provider, a stronger Gemini model reviews a citation-valid answer for grounding. If deterministic checks or the reviewer flag a problem, correction models are tried in order and their responses are checked again.
+7. Each model request has a 30-second timeout, and the complete answer/review/correction sequence has a 45-second budget. If models fail, time out, or cannot produce a validated answer, the app returns up to three clearly labeled quoted excerpts as a deterministic fallback—not a synthesized answer. When retrieval finds no passages, the app says it could not find relevant information.
 
 The fallback depends on successful embedding and retrieval; it cannot provide evidence if those steps fail. The ordered model lists and provider settings are configurable—see [DEPLOYMENT.md](./DEPLOYMENT.md).
 
@@ -99,7 +101,7 @@ The application follows a full-stack architecture:
 2. PDF.js extracts report text; authenticated server functions validate ownership, generate metadata, create embeddings, and run retrieval.
 3. Supabase stores metadata and document chunk data.
 4. pgvector enables similarity-based retrieval over embedded content.
-5. A configured AI provider generates embeddings, metadata, summaries, and context-grounded answers.
+5. Configured AI providers generate embeddings, metadata, summaries, and context-grounded answers; the embedding provider can be different from the chat/metadata provider.
 
 ## Key Challenges Solved
 
