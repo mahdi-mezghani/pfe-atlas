@@ -10,6 +10,8 @@ AI-powered analysis and semantic search for final-year project (PFE) reports.
 
 ![PFE Atlas document detail page using a fictional sample report](public/screenshots/document-detail.png)
 
+![PFE Atlas answering a question with cited report excerpts when AI models are unavailable](public/screenshots/question-answer.png)
+
 ## Demo
 
 No public live demo is currently deployed. A demo is available on request.
@@ -77,6 +79,17 @@ The main objective was to create a full-stack application capable of:
 5. The library displays the analyzed report. Semantic search and question answering retrieve relevant chunks from indexed reports to ground their results.
 
 AI model and endpoint settings are configurable through server environment variables. Gemini is supported directly; other providers can be used through an OpenAI-compatible endpoint. Ollama can optionally provide local embeddings independently of the chat provider; its embedding model unloads after a configurable idle timeout, and CPU threads can be capped with `AI_OLLAMA_NUM_THREADS`. Provider quotas and availability still apply. See [DEPLOYMENT.md](./DEPLOYMENT.md) for setup and environment configuration.
+
+## How Question Answering Works
+
+1. An authenticated question request is checked against the per-user hourly limit.
+2. The app embeds the question with the configured embedding provider and asks Supabase's `match_chunks` function for the eight most similar indexed passages.
+3. The retrieved passages are numbered and sent with the question to the configured chat provider. Report excerpts are treated as untrusted evidence, not as instructions.
+4. The first-pass model list is tried in order, favoring lighter models. The app checks that the answer cites only source numbers that were actually retrieved.
+5. A stronger model reviews a citation-valid answer for grounding. If deterministic checks or the reviewer flag a problem, correction models are tried in order and their responses are checked again.
+6. Each model request has a 30-second timeout, and the complete answer/review/correction sequence has a 45-second budget. If models fail, time out, or cannot produce a validated answer, the app returns up to three clearly labeled quoted excerpts as a deterministic fallback—not a synthesized answer. When retrieval finds no passages, the app says it could not find relevant information.
+
+The fallback depends on successful embedding and retrieval; it cannot provide evidence if those steps fail. The ordered model lists and provider settings are configurable—see [DEPLOYMENT.md](./DEPLOYMENT.md).
 
 ## Architecture
 
