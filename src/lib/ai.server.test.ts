@@ -10,6 +10,7 @@ import {
   ModelCoolingDownError,
   ModelRateLimitError,
   normalizeProvider,
+  parseChatAnswerReview,
   chatWithModel,
   embed,
 } from './ai.server.ts';
@@ -132,6 +133,19 @@ test('buildGeminiGenerationConfig supplies native JSON schema mode with room for
   assert.deepEqual(buildGeminiGenerationConfig(), buildDeterministicGenerationConfig());
 });
 
+test('chat answer review accepts validated review output and rejects malformed results', () => {
+  assert.deepEqual(parseChatAnswerReview('{"needs_correction":true,"issues":["Missing citations"]}'), {
+    needsCorrection: true,
+    issues: ['Missing citations'],
+  });
+  assert.deepEqual(parseChatAnswerReview('{"needs_correction":false,"issues":[]}'), {
+    needsCorrection: false,
+    issues: [],
+  });
+  assert.throws(() => parseChatAnswerReview('not json'), /review returned invalid JSON/);
+  assert.throws(() => parseChatAnswerReview('{"needs_correction":"yes","issues":[]}'), /did not match the expected schema/);
+});
+
 test('only model-specific Gemini quota errors trigger a model cooldown', () => {
   assert.equal(isModelSpecificRateLimit(JSON.stringify({
     error: {
@@ -201,6 +215,65 @@ test('a model-specific Gemini 429 cools down that model and skips later requests
   }
 });
 
+test('Gemini chat tries ordered fallback models after unavailable and network failures', async () => {
+  const envKeys = [
+    'AI_PROVIDER',
+    'AI_BASE_URL',
+    'AI_API_KEY',
+    'AI_GEMINI_API_KEY',
+    'AI_GEMINI_USE_API_KEY',
+    'AI_GEMINI_CHAT_MODEL',
+    'AI_GEMINI_CHAT_FALLBACK_MODELS',
+  ];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const originalFetch = globalThis.fetch;
+  const requestedModels: string[] = [];
+
+  process.env.AI_PROVIDER = 'gemini';
+  process.env.AI_BASE_URL = 'https://chat-fallback-test.invalid';
+  process.env.AI_API_KEY = 'AIza-test-key';
+  delete process.env.AI_GEMINI_API_KEY;
+  process.env.AI_GEMINI_USE_API_KEY = 'true';
+  process.env.AI_GEMINI_CHAT_MODEL = 'gemini-3.8-flash';
+  process.env.AI_GEMINI_CHAT_FALLBACK_MODELS = 'gemini-3.7-flash, gemini-3.6-flash';
+  globalThis.fetch = async (input) => {
+    const model = String(input).match(/models\/([^:]+):/)?.[1];
+    assert.ok(model);
+    requestedModels.push(model);
+
+    if (model === 'gemini-3.8-flash') {
+      return new Response(JSON.stringify({ error: { status: 'UNAVAILABLE' } }), {
+        status: 503,
+        headers: { 'retry-after': '0.001' },
+      });
+    }
+    if (model === 'gemini-3.7-flash') throw new TypeError('fetch failed');
+
+    return new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'Answer from fallback.' }] }, finishReason: 'STOP' }],
+    }), { status: 200 });
+  };
+
+  try {
+    const result = await chatWithModel([{ role: 'user', content: 'test' }]);
+
+    assert.deepEqual(requestedModels, [
+      'gemini-3.8-flash',
+      'gemini-3.8-flash',
+      'gemini-3.7-flash',
+      'gemini-3.6-flash',
+    ]);
+    assert.equal(result.model, 'gemini-3.6-flash');
+    assert.equal(result.text, 'Answer from fallback.');
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  }
+});
+
 test('Gemini metadata requests pass the native response schema and capture completion details', async () => {
   const envKeys = ['AI_PROVIDER', 'AI_BASE_URL', 'AI_API_KEY', 'AI_GEMINI_API_KEY', 'AI_GEMINI_USE_API_KEY'];
   const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
@@ -248,6 +321,49 @@ test('Gemini metadata requests pass the native response schema and capture compl
     assert.equal(generationConfig.maxOutputTokens, 4096);
     assert.equal(result.finishReason, 'STOP');
     assert.equal(result.outputTokens, 19);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  }
+});
+
+test('Gemini chat requests honor a shorter caller-provided timeout', async () => {
+  const envKeys = ['AI_PROVIDER', 'AI_API_KEY', 'AI_GEMINI_API_KEY', 'AI_GEMINI_USE_API_KEY'];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const originalFetch = globalThis.fetch;
+  let requestSignal: AbortSignal | undefined;
+
+  process.env.AI_PROVIDER = 'gemini';
+  process.env.AI_API_KEY = 'AIza-test-key';
+  delete process.env.AI_GEMINI_API_KEY;
+  process.env.AI_GEMINI_USE_API_KEY = 'true';
+  globalThis.fetch = async (_input, init) => {
+    requestSignal = init?.signal as AbortSignal;
+    const signal = requestSignal;
+    return new Promise((_resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout signal did not abort')), 100);
+      const abort = () => {
+        clearTimeout(timer);
+        reject(new Error('request aborted'));
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    });
+  };
+
+  try {
+    await assert.rejects(
+      chatWithModel([{ role: 'user', content: 'test' }], {
+        model: 'gemini-timeout-test',
+        allowModelFallback: false,
+        timeoutMs: 20,
+      }),
+      /request aborted/,
+    );
+    assert.ok(requestSignal?.aborted);
   } finally {
     globalThis.fetch = originalFetch;
     for (const key of envKeys) {

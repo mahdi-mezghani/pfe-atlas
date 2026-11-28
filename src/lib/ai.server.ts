@@ -6,9 +6,11 @@
 //   AI_GEMINI_API_KEY      Gemini-specific bearer token
 //   AI_CHAT_MODEL          OpenAI-compatible chat model override
 //   AI_EMBEDDING_MODEL     OpenAI-compatible embedding model override
-//   AI_GEMINI_CHAT_MODEL   Gemini chat model override
+//   AI_GEMINI_CHAT_MODEL   Gemini first-pass chat model override
+//   AI_GEMINI_CHAT_CORRECTION_MODEL  Gemini answer-review/correction model
 //   AI_GEMINI_EMBEDDING_MODEL Gemini embedding model override
 //   AI_GEMINI_USE_API_KEY   true to send Gemini key as `?key=...` instead of a bearer token
+//   AI_GEMINI_CHAT_FALLBACK_MODELS  ordered comma-separated Gemini chat fallback models
 //   AI_EMBEDDING_PROVIDER  optional independent embedding provider (e.g. ollama)
 //   AI_OLLAMA_BASE_URL     Ollama server URL for local embeddings
 //   AI_OLLAMA_EMBEDDING_MODEL Ollama embedding model override
@@ -17,6 +19,7 @@
 //   AI_METADATA_INITIAL_MODEL  lower-cost model for the first metadata pass
 //   AI_METADATA_RETRY_MODEL    stronger model for metadata correction
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
+const CHAT_REQUEST_TIMEOUT_MS = 30_000;
 const MODEL_RATE_LIMIT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const modelRateLimitCooldowns = new Map<string, number>();
 
@@ -140,7 +143,7 @@ function geminiUrl(path: string) {
 
 function chatModel() {
   if (provider() === "gemini") {
-    return process.env.AI_GEMINI_CHAT_MODEL || "gemini-3.8-flash";
+    return process.env.AI_GEMINI_CHAT_MODEL || "gemini-3.5-flash";
   }
   return process.env.AI_CHAT_MODEL || "openai/gpt-5.5";
 }
@@ -150,14 +153,9 @@ function geminiChatModels(requestedModel?: string): string[] {
   const configuredFallbacks = process.env.AI_GEMINI_CHAT_FALLBACK_MODELS;
   const fallbacks = configuredFallbacks === undefined
     ? [
-        "gemini-3.7-flash",
         "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
       ]
     : configuredFallbacks.split(",").map((model) => model.trim()).filter(Boolean);
   return Array.from(new Set([primary, ...fallbacks.filter((model) => model !== primary)]));
@@ -208,17 +206,33 @@ function headers(): Record<string, string> {
   throw new Error("Missing AI_API_KEY for the configured AI provider.");
 }
 
-async function fetchChatWithRetry(url: string, init: RequestInit): Promise<Response> {
+async function fetchChatWithRetry(
+  url: string,
+  init: RequestInit,
+  timeoutMs = CHAT_REQUEST_TIMEOUT_MS,
+): Promise<Response> {
   const retryDelays = [3000];
+  const signal = AbortSignal.timeout(timeoutMs);
   for (let attempt = 0; ; attempt += 1) {
-    const response = await fetch(url, init);
+    const response = await fetch(url, { ...init, signal });
     if (![502, 503, 504].includes(response.status) || attempt >= retryDelays.length) return response;
 
     const retryAfterSeconds = Number(response.headers.get("retry-after"));
     const delay = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
       ? Math.min(retryAfterSeconds * 1000, 10000)
       : retryDelays[attempt];
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new Error("Chat request aborted."));
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, delay);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 }
 
@@ -242,6 +256,31 @@ export function buildGeminiGenerationConfig(jsonSchema?: unknown) {
           responseSchema: jsonSchema,
         }),
   };
+}
+
+export type ChatAnswerReview = {
+  needsCorrection: boolean;
+  issues: string[];
+};
+
+export function parseChatAnswerReview(text: string): ChatAnswerReview {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Chat answer review returned invalid JSON.");
+  }
+
+  const review = asRecord(parsed);
+  if (
+    typeof review?.needs_correction !== "boolean" ||
+    !Array.isArray(review.issues) ||
+    !review.issues.every((issue) => typeof issue === "string")
+  ) {
+    throw new Error("Chat answer review did not match the expected schema.");
+  }
+
+  return { needsCorrection: review.needs_correction, issues: review.issues };
 }
 
 function buildGeminiPrompt(messages: ChatMessage[], jsonSchema?: { name: string; schema: unknown }) {
@@ -278,17 +317,6 @@ export function isModelSpecificRateLimit(errorText: string): boolean {
   const hasModelLimit = quotaNames.some((name) => name.includes("permodel"));
   const hasProjectWideLimit = quotaNames.some((name) => name.includes("perproject") && !name.includes("permodel"));
   return hasModelLimit && !hasProjectWideLimit;
-}
-
-function isModelOverloaded(errorText: string): boolean {
-  try {
-    const error = asRecord(asRecord(JSON.parse(errorText))?.error);
-    return error?.status === "UNAVAILABLE" &&
-      typeof error.message === "string" &&
-      /this model is currently experiencing high demand/i.test(error.message);
-  } catch {
-    return false;
-  }
 }
 
 export async function embed(inputs: string[]): Promise<number[][]> {
@@ -377,6 +405,7 @@ type ChatOptions = {
   model?: string;
   allowModelFallback?: boolean;
   json_schema?: { name: string; schema: unknown };
+  timeoutMs?: number;
 };
 
 export async function chatWithModel(
@@ -421,11 +450,20 @@ export async function chatWithModel(
         };
       }
 
-      const res = await fetchChatWithRetry(geminiUrl(`/v1beta/models/${model}:generateContent`), {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify(body),
-      });
+      let res: Response;
+      try {
+        res = await fetchChatWithRetry(geminiUrl(`/v1beta/models/${model}:generateContent`), {
+          method: "POST",
+          headers: headers(),
+          body: JSON.stringify(body),
+        }, Math.min(opts.timeoutMs ?? CHAT_REQUEST_TIMEOUT_MS, CHAT_REQUEST_TIMEOUT_MS));
+      } catch (error) {
+        if (index === models.length - 1) throw error;
+        console.warn(`[ai] chat request failed for ${model}; trying ${models[index + 1]}`, {
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        continue;
+      }
 
       if (!res.ok) {
         const errorText = await res.text();
@@ -435,7 +473,7 @@ export async function chatWithModel(
         const canFallback = hasFallback && (
           res.status === 404 ||
           modelRateLimited ||
-          (res.status === 503 && isModelOverloaded(errorText))
+          res.status === 503
         );
         if (canFallback) {
           console.warn(`[ai] model ${model} unavailable or model-rate-limited; trying ${models[index + 1]}`, {
@@ -500,7 +538,7 @@ export async function chatWithModel(
     method: "POST",
     headers: headers(),
     body: JSON.stringify(body),
-  });
+  }, Math.min(opts.timeoutMs ?? CHAT_REQUEST_TIMEOUT_MS, CHAT_REQUEST_TIMEOUT_MS));
   if (!res.ok) {
     const text = await res.text();
     if (res.status === 429) throw new Error("Rate limit reached. Please try again shortly.");
